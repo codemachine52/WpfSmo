@@ -1,487 +1,605 @@
-using System.Diagnostics;
+using System;
 using System.Globalization;
 using System.IO;
-using System.Text;
 using System.Windows;
 using System.Windows.Controls;
-using ClosedXML.Excel;
+using System.Windows.Input;
+using System.Windows.Media;
 using Microsoft.Win32;
+using SimplexMethodApp.Models;
 
-namespace WpfApp1
+namespace SimplexMethodApp
 {
-    public enum ResultKind { Probability, Count, Rate, Time }
-
-    // Строка исходных данных (как ввёл пользователь)
-    public record InputRow(string Name, string Symbol, object Value, string Unit);
-
-    // Строка результата. Для Time значение хранится в ЧАСАХ.
-    public record ResultRow(string Name, string Symbol, double Value, ResultKind Kind, string Unit = "", bool ShowPercent = false);
-
     public partial class MainWindow : Window
     {
-        private bool _initialized;
+        private SimplexProblem _currentProblem;
+        private SimplexResult _lastResult;
 
-        // Снимок последнего расчёта — именно он выгружается в Excel
-        private string _lastType = "";
-        private List<InputRow>? _lastInputs;
-        private List<ResultRow>? _lastResults;
-        private double _lastLambda, _lastMu, _lastRho;
+        private TextBox[] _objBoxes;
+        private TextBox[,] _matrixBoxes;
+        private ComboBox[] _signCombos;
+        private TextBox[] _rhsBoxes;
 
         public MainWindow()
         {
             InitializeComponent();
-            _initialized = true;
-            UpdateVisibility();
+            LoadProblemToUi(SimplexProblem.CreateDefaultVariant4());
         }
 
-        // ---------- Видимость полей ввода ----------
-        private void InputModeChanged(object sender, SelectionChangedEventArgs e)
+        private void LoadProblemToUi(SimplexProblem p)
         {
-            if (!_initialized) return;
-            UpdateVisibility();
+            _currentProblem = p;
+            _lastResult = null;
+            ResultCard.Visibility = Visibility.Collapsed;
+
+            VarsCountBox.Text = p.VariablesCount.ToString();
+            ConsCountBox.Text = p.ConstraintsCount.ToString();
+            GoalCombo.SelectedIndex = p.IsMaximize ? 0 : 1;
+            IntegerCheckBox.IsChecked = p.RequireInteger;
+
+            BuildInputUi(p);
         }
 
-        private void UpdateVisibility()
+        private void BuildInputUi(SimplexProblem p)
         {
-            int type = CmbSystemType.SelectedIndex;
-            GridN.Visibility = NeedsN(type) ? Visibility.Visible : Visibility.Collapsed;
-            GridM.Visibility = NeedsM(type) ? Visibility.Visible : Visibility.Collapsed;
+            int n = p.VariablesCount;
+            int m = p.ConstraintsCount;
+            var cellStyle = (Style)FindResource("CellTextBox");
 
-            bool lambdaIsRate = CmbLambdaInputType.SelectedIndex == 0;
-            GridLambda.Visibility = lambdaIsRate ? Visibility.Visible : Visibility.Collapsed;
-            GridTpr.Visibility = lambdaIsRate ? Visibility.Collapsed : Visibility.Visible;
+            _objBoxes = new TextBox[n];
+            _matrixBoxes = new TextBox[m, n];
+            _signCombos = new ComboBox[m];
+            _rhsBoxes = new TextBox[m];
 
-            bool muIsRate = CmbMuInputType.SelectedIndex == 0;
-            GridMu.Visibility = muIsRate ? Visibility.Visible : Visibility.Collapsed;
-            GridTobs.Visibility = muIsRate ? Visibility.Collapsed : Visibility.Visible;
-        }
+            // Единая сетка навигации стрелками: строка 0 = целевая функция, строки 1..m = ограничения + правая часть
+            var navGrid = new TextBox[m + 1, n + 1];
 
-        private static bool NeedsN(int type) => type == 1 || type == 3 || type == 5;
-        private static bool NeedsM(int type) => type == 4 || type == 5;
-
-        // ---------- Чтение и проверка ввода ----------
-        private static double ReadDouble(TextBox box, string what)
-        {
-            string s = box.Text.Trim().Replace(',', '.');
-            if (!double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out double v)
-                || v <= 0 || double.IsInfinity(v))
-                throw new Exception($"Введите {what} — положительное число.");
-            return v;
-        }
-
-        private static int ReadInt(TextBox box, string what)
-        {
-            if (!int.TryParse(box.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int v) || v < 1)
-                throw new Exception($"Введите {what} — целое число не меньше 1.");
-            return v;
-        }
-
-        private static string ItemText(ComboBox cmb) =>
-            (cmb.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "";
-
-        // Интенсивность: в час / в мин / в сек  ->  в час
-        private static double RateToPerHour(double v, int unit) => unit switch
-        {
-            0 => v,
-            1 => v * 60,
-            _ => v * 3600
-        };
-
-        // Время: мин / час / сек  ->  часы
-        private static double TimeToHours(double v, int unit) => unit switch
-        {
-            0 => v / 60,
-            1 => v,
-            _ => v / 3600
-        };
-
-        // ---------- Кнопка «Рассчитать» ----------
-        private void BtnCalculate_Click(object sender, RoutedEventArgs e)
-        {
-            try
+            // 1. Целевая функция
+            ObjectivePanel.Children.Clear();
+            ObjectivePanel.Children.Add(new TextBlock
             {
-                int type = CmbSystemType.SelectedIndex;
-                string typeName = ItemText(CmbSystemType);
-                var inputs = new List<InputRow> { new("Тип СМО", "", typeName, "") };
+                Text = "F(x) =",
+                FontSize = 14,
+                FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 10, 0)
+            });
 
-                int n = 1, m = 0;
-                if (NeedsN(type))
+            for (int j = 0; j < n; j++)
+            {
+                if (j > 0)
                 {
-                    n = ReadInt(TxtN, "число каналов n");
-                    inputs.Add(new("Число каналов", "n", n, "шт."));
-                }
-                if (NeedsM(type))
-                {
-                    m = ReadInt(TxtM, "максимальную длину очереди m");
-                    inputs.Add(new("Максимальная длина очереди", "m", m, "мест"));
-                }
-
-                // λ — из интенсивности или из времени между заявками
-                double lambda;
-                if (CmbLambdaInputType.SelectedIndex == 0)
-                {
-                    double v = ReadDouble(TxtLambda, "интенсивность потока заявок λ");
-                    lambda = RateToPerHour(v, CmbLambdaUnit.SelectedIndex);
-                    inputs.Add(new("Интенсивность потока заявок", "λ", v, ItemText(CmbLambdaUnit)));
-                }
-                else
-                {
-                    double t = ReadDouble(TxtTpr, "среднее время между заявками t_пр");
-                    lambda = 1.0 / TimeToHours(t, CmbTprUnit.SelectedIndex);
-                    inputs.Add(new("Среднее время между заявками", "t_пр", t, ItemText(CmbTprUnit)));
+                    ObjectivePanel.Children.Add(new TextBlock
+                    {
+                        Text = "+",
+                        FontSize = 14,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Margin = new Thickness(4, 0, 4, 0)
+                    });
                 }
 
-                // μ — из интенсивности или из времени обслуживания
-                double mu;
-                if (CmbMuInputType.SelectedIndex == 0)
+                var tb = new TextBox
                 {
-                    double v = ReadDouble(TxtMu, "интенсивность обслуживания μ");
-                    mu = RateToPerHour(v, CmbMuUnit.SelectedIndex);
-                    inputs.Add(new("Интенсивность обслуживания", "μ", v, ItemText(CmbMuUnit)));
-                }
-                else
-                {
-                    double t = ReadDouble(TxtTobs, "время обслуживания t_обс");
-                    mu = 1.0 / TimeToHours(t, CmbTobsUnit.SelectedIndex);
-                    inputs.Add(new("Среднее время обслуживания", "t_обс", t, ItemText(CmbTobsUnit)));
-                }
-
-                double rho = lambda / mu;
-
-                List<ResultRow> results = type switch
-                {
-                    0 => CalculateSingleFail(lambda, mu),
-                    1 => CalculateMultiFail(lambda, mu, n),
-                    2 => CalculateSingleInfiniteQueue(lambda, rho),
-                    3 => CalculateMultiInfiniteQueue(lambda, rho, n),
-                    4 => CalculateSingleLimitedQueue(lambda, rho, m),
-                    _ => CalculateMultiLimitedQueue(lambda, mu, rho, n, m)
+                    Style = cellStyle,
+                    Text = p.Objective[j].ToString("0.####", CultureInfo.InvariantCulture)
                 };
+                AttachNav(tb, navGrid, 0, j);
+                _objBoxes[j] = tb;
+                navGrid[0, j] = tb;
+                ObjectivePanel.Children.Add(tb);
 
-                // Сохраняем снимок для выгрузки
-                _lastType = typeName;
-                _lastInputs = inputs;
-                _lastResults = results;
-                _lastLambda = lambda;
-                _lastMu = mu;
-                _lastRho = rho;
-
-                var sb = new StringBuilder();
-                sb.AppendLine($"Тип СМО: {typeName}");
-                sb.AppendLine("Приведённые параметры:");
-                sb.AppendLine($"λ = {lambda:F4} заявок/час; μ = {mu:F4} обсл./час; ρ = {rho:F4}");
-                sb.AppendLine(new string('-', 60));
-                foreach (var r in results)
-                    sb.AppendLine($"{r.Name} ({r.Symbol}): {FormatValue(r)}");
-
-                TxtResults.Text = sb.ToString();
+                ObjectivePanel.Children.Add(new TextBlock
+                {
+                    Text = $"x{j + 1}",
+                    FontSize = 13.5,
+                    FontWeight = FontWeights.Medium,
+                    Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#374151")),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(3, 0, 6, 0)
+                });
             }
-            catch (Exception ex)
+
+            // 2. Таблица ограничений
+            ConstraintsGrid.Children.Clear();
+            ConstraintsGrid.RowDefinitions.Clear();
+            ConstraintsGrid.ColumnDefinitions.Clear();
+
+            for (int i = 0; i < m + 1; i++)
+                ConstraintsGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            for (int j = 0; j < n + 3; j++)
+                ConstraintsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            AddHeaderCell(ConstraintsGrid, "Ограничение", 0, 0, "#F9FAFB", "#374151");
+            for (int j = 0; j < n; j++)
+                AddHeaderCell(ConstraintsGrid, $"x{j + 1}", 0, j + 1, "#F9FAFB", "#374151");
+            AddHeaderCell(ConstraintsGrid, "Знак", 0, n + 1, "#F9FAFB", "#374151");
+            AddHeaderCell(ConstraintsGrid, "Правая часть (b)", 0, n + 2, "#EFF6FF", "#1D4ED8");
+
+            for (int i = 0; i < m; i++)
             {
-                MessageBox.Show(ex.Message, "Ошибка", MessageBoxButton.OK, MessageBoxImage.Error);
+                AddHeaderCell(ConstraintsGrid, $"({i + 1})", i + 1, 0, "#F9FAFB", "#374151");
+
+                for (int j = 0; j < n; j++)
+                {
+                    var tb = new TextBox
+                    {
+                        Style = cellStyle,
+                        Text = p.Matrix[i, j].ToString("0.####", CultureInfo.InvariantCulture)
+                    };
+                    AttachNav(tb, navGrid, i + 1, j);
+                    Grid.SetRow(tb, i + 1);
+                    Grid.SetColumn(tb, j + 1);
+                    ConstraintsGrid.Children.Add(tb);
+                    _matrixBoxes[i, j] = tb;
+                    navGrid[i + 1, j] = tb;
+                }
+
+                var cb = new ComboBox
+                {
+                    Width = 58,
+                    Height = 32,
+                    Margin = new Thickness(4, 2, 4, 2),
+                    FontSize = 13.5,
+                    HorizontalContentAlignment = HorizontalAlignment.Center,
+                    VerticalContentAlignment = VerticalAlignment.Center
+                };
+                cb.Items.Add("≤");
+                cb.Items.Add("≥");
+                cb.Items.Add("=");
+                cb.SelectedIndex = p.Signs[i] == ConstraintSign.GreaterOrEqual ? 1 : (p.Signs[i] == ConstraintSign.Equal ? 2 : 0);
+                Grid.SetRow(cb, i + 1);
+                Grid.SetColumn(cb, n + 1);
+                ConstraintsGrid.Children.Add(cb);
+                _signCombos[i] = cb;
+
+                var bTb = new TextBox
+                {
+                    Style = cellStyle,
+                    Width = 76,
+                    Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#F8FAFC")),
+                    FontWeight = FontWeights.SemiBold,
+                    Text = p.Rhs[i].ToString("0.####", CultureInfo.InvariantCulture)
+                };
+                AttachNav(bTb, navGrid, i + 1, n);
+                Grid.SetRow(bTb, i + 1);
+                Grid.SetColumn(bTb, n + 2);
+                ConstraintsGrid.Children.Add(bTb);
+                _rhsBoxes[i] = bTb;
+                navGrid[i + 1, n] = bTb;
             }
+
+            UpdateNonNegText(n);
         }
 
-        private static string FormatValue(ResultRow r) => r.Kind switch
+        private void UpdateNonNegText(int n)
         {
-            ResultKind.Probability => r.ShowPercent ? $"{r.Value:F4} ({r.Value * 100:F2}%)" : $"{r.Value:F4}",
-            ResultKind.Rate => $"{r.Value:F2} {r.Unit}",
-            ResultKind.Time => FormatTime(r.Value),
-            _ => string.IsNullOrEmpty(r.Unit) ? $"{r.Value:F4}" : $"{r.Value:F4} {r.Unit}"
-        };
-
-        private static string FormatTime(double hours)
-        {
-            if (hours < 0.016)
-                return $"{hours * 3600:F2} сек.";
-            return $"{hours:F4} ч. ({hours * 60:F2} мин.)";
+            string varsList = n <= 4
+                ? string.Join(", ", BuildVarNames(n))
+                : $"x1, x2, ..., x{n}";
+            bool isInt = IntegerCheckBox != null && IntegerCheckBox.IsChecked == true;
+            NonNegText.Text = isInt
+                ? $"Условия на переменные: {varsList} ≥ 0, целые"
+                : $"Условие неотрицательности: {varsList} ≥ 0";
         }
 
-        // ---------- Выгрузка в настоящий .xlsx ----------
-        private void BtnExport_Click(object sender, RoutedEventArgs e)
+        private void IntegerCheckBox_Changed(object sender, RoutedEventArgs e)
         {
-            if (_lastResults == null || _lastInputs == null)
+            if (_objBoxes != null) UpdateNonNegText(_objBoxes.Length);
+        }
+
+        private static string[] BuildVarNames(int n)
+        {
+            var arr = new string[n];
+            for (int j = 0; j < n; j++) arr[j] = $"x{j + 1}";
+            return arr;
+        }
+
+        private static void AttachNav(TextBox tb, TextBox[,] navGrid, int r, int c)
+        {
+            tb.GotKeyboardFocus += (s, e) => tb.SelectAll();
+            tb.PreviewMouseLeftButtonDown += (s, e) =>
             {
-                MessageBox.Show("Сначала выполните расчёт, чтобы было что выгружать.", "Внимание",
-                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                if (!tb.IsKeyboardFocusWithin)
+                {
+                    e.Handled = true;
+                    tb.Focus();
+                }
+            };
+            tb.PreviewKeyDown += (s, e) =>
+            {
+                int maxR = navGrid.GetLength(0) - 1;
+                int maxC = navGrid.GetLength(1) - 1;
+                int nr = r, nc = c;
+
+                if (e.Key == Key.Up) nr--;
+                else if (e.Key == Key.Down || e.Key == Key.Enter) nr++;
+                else if (e.Key == Key.Left) nc--;
+                else if (e.Key == Key.Right) nc++;
+                else return;
+
+                if (nr >= 0 && nr <= maxR && nc >= 0 && nc <= maxC && navGrid[nr, nc] != null)
+                {
+                    navGrid[nr, nc].Focus();
+                    e.Handled = true;
+                }
+            };
+        }
+
+        private bool TryReadProblemFromUi(out SimplexProblem problem)
+        {
+            int n = _objBoxes.Length;
+            int m = _rhsBoxes.Length;
+            var obj = new double[n];
+            var matrix = new double[m, n];
+            var signs = new ConstraintSign[m];
+            var rhs = new double[m];
+
+            for (int j = 0; j < n; j++)
+            {
+                if (!TryParseSigned(_objBoxes[j].Text, out obj[j]))
+                {
+                    problem = null;
+                    return false;
+                }
+            }
+
+            for (int i = 0; i < m; i++)
+            {
+                for (int j = 0; j < n; j++)
+                {
+                    if (!TryParseSigned(_matrixBoxes[i, j].Text, out matrix[i, j]))
+                    {
+                        problem = null;
+                        return false;
+                    }
+                }
+                if (!TryParseSigned(_rhsBoxes[i].Text, out rhs[i]))
+                {
+                    problem = null;
+                    return false;
+                }
+                int idx = _signCombos[i].SelectedIndex;
+                signs[i] = idx == 1 ? ConstraintSign.GreaterOrEqual : (idx == 2 ? ConstraintSign.Equal : ConstraintSign.LessOrEqual);
+            }
+
+            problem = new SimplexProblem
+            {
+                VariablesCount = n,
+                ConstraintsCount = m,
+                IsMaximize = GoalCombo.SelectedIndex == 0,
+                RequireInteger = IntegerCheckBox.IsChecked == true,
+                Objective = obj,
+                Matrix = matrix,
+                Signs = signs,
+                Rhs = rhs
+            };
+            _currentProblem = problem;
+            return true;
+        }
+
+        private static bool TryParseSigned(string text, out double val)
+        {
+            text = (text ?? string.Empty).Trim().Replace(',', '.');
+            return double.TryParse(text, NumberStyles.Any, CultureInfo.InvariantCulture, out val)
+                && !double.IsNaN(val) && !double.IsInfinity(val);
+        }
+
+        private void Resize_Click(object sender, RoutedEventArgs e)
+        {
+            if (!int.TryParse(VarsCountBox.Text, out int newN) || !int.TryParse(ConsCountBox.Text, out int newM)
+                || newN < 1 || newN > 15 || newM < 1 || newM > 15)
+            {
+                MessageBox.Show("Введите количество переменных и ограничений от 1 до 15.", "Ошибка", MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
 
-            var sfd = new SaveFileDialog
+            SimplexProblem oldP;
+            TryReadProblemFromUi(out oldP);
+            if (oldP == null) oldP = _currentProblem;
+
+            var next = SimplexProblem.CreateEmpty(newN, newM, GoalCombo.SelectedIndex == 0, IntegerCheckBox.IsChecked == true);
+            if (oldP != null)
             {
-                Filter = "Книга Excel (*.xlsx)|*.xlsx",
-                DefaultExt = ".xlsx",
-                FileName = "Результаты_СМО.xlsx"
+                for (int j = 0; j < Math.Min(newN, oldP.VariablesCount); j++)
+                    next.Objective[j] = oldP.Objective[j];
+
+                for (int i = 0; i < Math.Min(newM, oldP.ConstraintsCount); i++)
+                {
+                    next.Signs[i] = oldP.Signs[i];
+                    next.Rhs[i] = oldP.Rhs[i];
+                    for (int j = 0; j < Math.Min(newN, oldP.VariablesCount); j++)
+                        next.Matrix[i, j] = oldP.Matrix[i, j];
+                }
+            }
+
+            LoadProblemToUi(next);
+        }
+
+        private void LoadVariant4_Click(object sender, RoutedEventArgs e)
+        {
+            var v4 = SimplexProblem.CreateDefaultVariant4();
+            v4.RequireInteger = IntegerCheckBox != null && IntegerCheckBox.IsChecked == true;
+            LoadProblemToUi(v4);
+        }
+
+        private void Clear_Click(object sender, RoutedEventArgs e)
+        {
+            int n = _objBoxes != null ? _objBoxes.Length : 3;
+            int m = _rhsBoxes != null ? _rhsBoxes.Length : 4;
+            LoadProblemToUi(SimplexProblem.CreateEmpty(n, m, GoalCombo.SelectedIndex == 0, IntegerCheckBox.IsChecked == true));
+        }
+
+        private void Solve_Click(object sender, RoutedEventArgs e)
+        {
+            if (!TryReadProblemFromUi(out var problem))
+            {
+                MessageBox.Show("Проверьте корректность введённых чисел.", "Ошибка ввода", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            _lastResult = SimplexSolver.Solve(problem);
+            RenderResult(problem, _lastResult);
+        }
+
+        private void RenderResult(SimplexProblem p, SimplexResult r)
+        {
+            ResultCard.Visibility = Visibility.Visible;
+            StatusText.Text = r.Message;
+            SolutionCardsPanel.Children.Clear();
+            CheckGrid.Children.Clear();
+            CheckGrid.RowDefinitions.Clear();
+            CheckGrid.ColumnDefinitions.Clear();
+            StepsPanel.Children.Clear();
+
+            if (r.Status == SimplexStatus.Optimal && r.Solution != null)
+            {
+                ObjectiveBadge.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#EFF6FF"));
+                ObjectiveValueText.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#1D4ED8"));
+                ObjectiveValueText.Text = $"F* = {r.ObjectiveValue:0.####}";
+
+                for (int j = 0; j < r.Solution.Length; j++)
+                {
+                    var card = new Border
+                    {
+                        Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#F8FAFC")),
+                        BorderBrush = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#BFDBFE")),
+                        BorderThickness = new Thickness(1),
+                        CornerRadius = new CornerRadius(6),
+                        Padding = new Thickness(14, 8, 14, 8),
+                        Margin = new Thickness(0, 0, 8, 8)
+                    };
+                    var sp = new StackPanel();
+                    sp.Children.Add(new TextBlock
+                    {
+                        Text = $"x{j + 1}",
+                        FontSize = 11.5,
+                        Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#6B7280")),
+                        HorizontalAlignment = HorizontalAlignment.Center
+                    });
+                    sp.Children.Add(new TextBlock
+                    {
+                        Text = r.Solution[j].ToString("0.####", CultureInfo.InvariantCulture),
+                        FontSize = 15,
+                        FontWeight = FontWeights.Bold,
+                        Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#1E40AF")),
+                        HorizontalAlignment = HorizontalAlignment.Center
+                    });
+                    card.Child = sp;
+                    SolutionCardsPanel.Children.Add(card);
+                }
+
+                CheckSection.Visibility = Visibility.Visible;
+                for (int i = 0; i < p.ConstraintsCount + 1; i++)
+                    CheckGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                for (int c = 0; c < 5; c++)
+                    CheckGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                AddHeaderCell(CheckGrid, "Ограничение", 0, 0, "#F9FAFB", "#374151");
+                AddHeaderCell(CheckGrid, "Левая часть", 0, 1, "#F9FAFB", "#374151");
+                AddHeaderCell(CheckGrid, "Знак", 0, 2, "#F9FAFB", "#374151");
+                AddHeaderCell(CheckGrid, "Правая часть", 0, 3, "#F9FAFB", "#374151");
+                AddHeaderCell(CheckGrid, "Остаток / Запас", 0, 4, "#F9FAFB", "#374151");
+
+                for (int i = 0; i < p.ConstraintsCount; i++)
+                {
+                    double lhs = 0;
+                    for (int j = 0; j < p.VariablesCount; j++) lhs += p.Matrix[i, j] * r.Solution[j];
+                    double diff = Math.Abs(p.Rhs[i] - lhs);
+
+                    AddDataCell(CheckGrid, $"({i + 1})", i + 1, 0, false);
+                    AddDataCell(CheckGrid, lhs.ToString("0.####", CultureInfo.InvariantCulture), i + 1, 1, false);
+                    AddDataCell(CheckGrid, SimplexProblem.SignToDisplay(p.Signs[i]), i + 1, 2, false);
+                    AddDataCell(CheckGrid, p.Rhs[i].ToString("0.####", CultureInfo.InvariantCulture), i + 1, 3, false);
+                    AddDataCell(CheckGrid, diff < 1e-6 ? "0 (активно)" : diff.ToString("0.####", CultureInfo.InvariantCulture), i + 1, 4, diff < 1e-6);
+                }
+            }
+            else
+            {
+                ObjectiveBadge.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#FEF2F2"));
+                ObjectiveValueText.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#B91C1C"));
+                ObjectiveValueText.Text = r.Status == SimplexStatus.Infeasible ? "Нет решений" : "Не ограничена";
+                CheckSection.Visibility = Visibility.Collapsed;
+            }
+
+            // Отрисовка симплекс-таблиц по шагам
+            if (r.Steps != null)
+            {
+                foreach (var step in r.Steps)
+                {
+                    StepsPanel.Children.Add(new TextBlock
+                    {
+                        Text = step.Title,
+                        FontSize = 12.5,
+                        FontWeight = FontWeights.SemiBold,
+                        Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#374151")),
+                        Margin = new Thickness(0, 10, 0, 6)
+                    });
+
+                    var sv = new ScrollViewer
+                    {
+                        HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+                        VerticalScrollBarVisibility = ScrollBarVisibility.Disabled
+                    };
+                    var tblGrid = new Grid();
+                    int rows = step.Tableau.GetLength(0);
+                    int cols = step.Tableau.GetLength(1);
+
+                    for (int i = 0; i <= rows; i++) tblGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                    for (int j = 0; j <= cols; j++) tblGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                    AddHeaderCell(tblGrid, "Базис", 0, 0, "#F3F4F6", "#374151");
+                    for (int j = 0; j < cols; j++)
+                        AddHeaderCell(tblGrid, step.ColumnNames[j], 0, j + 1, "#F3F4F6", "#374151");
+
+                    for (int i = 0; i < rows; i++)
+                    {
+                        AddHeaderCell(tblGrid, step.RowBasisNames[i], i + 1, 0, i == rows - 1 ? "#EFF6FF" : "#F9FAFB", i == rows - 1 ? "#1D4ED8" : "#374151");
+                        for (int j = 0; j < cols; j++)
+                        {
+                            bool isPivot = (i == step.PivotRow && j == step.PivotCol);
+                            AddDataCell(tblGrid, step.Tableau[i, j].ToString("0.###", CultureInfo.InvariantCulture), i + 1, j + 1, isPivot);
+                        }
+                    }
+
+                    sv.Content = tblGrid;
+                    StepsPanel.Children.Add(sv);
+                }
+            }
+        }
+
+        private void LoadFile_Click(object sender, RoutedEventArgs e)
+        {
+            var dlg = new OpenFileDialog
+            {
+                Title = "Загрузить задачу ЗЛП из файла",
+                Filter = "Текстовые файлы (*.txt)|*.txt|Все файлы (*.*)|*.*"
             };
-            if (sfd.ShowDialog() != true) return;
+            if (dlg.ShowDialog() != true) return;
 
             try
             {
-                ExportToExcel(sfd.FileName);
-
-                var answer = MessageBox.Show("Файл сохранён.\nОткрыть его в Excel?", "Готово",
-                    MessageBoxButton.YesNo, MessageBoxImage.Information);
-                if (answer == MessageBoxResult.Yes)
-                    Process.Start(new ProcessStartInfo(sfd.FileName) { UseShellExecute = true });
-            }
-            catch (IOException)
-            {
-                MessageBox.Show("Не удалось записать файл. Возможно, он уже открыт в Excel — закройте его и повторите.",
-                    "Ошибка", MessageBoxButton.OK, MessageBoxImage.Error);
+                var loaded = FileService.LoadProblemFromTxt(dlg.FileName);
+                LoadProblemToUi(loaded);
+                MessageBox.Show($"Задача успешно загружена ({loaded.VariablesCount} перем., {loaded.ConstraintsCount} огр.).",
+                    "Загрузка из файла", MessageBoxButton.OK, MessageBoxImage.Information);
             }
             catch (Exception ex)
             {
-                MessageBox.Show("Ошибка при сохранении файла: " + ex.Message, "Ошибка",
-                    MessageBoxButton.OK, MessageBoxImage.Error);
+                MessageBox.Show($"Ошибка чтения файла:\n{ex.Message}", "Ошибка", MessageBoxButton.OK, MessageBoxImage.Error);
             }
         }
 
-        private void ExportToExcel(string path)
+        private void SaveProblem_Click(object sender, RoutedEventArgs e)
         {
-            using var wb = new XLWorkbook();
-            var ws = wb.Worksheets.Add("Результаты СМО");
-
-            ws.Column(1).Width = 42;
-            ws.Column(2).Width = 14;
-            ws.Column(3).Width = 18;
-            ws.Column(4).Width = 16;
-
-            int row = 1;
-            ws.Cell(row, 1).Value = "Расчёт характеристик СМО";
-            ws.Cell(row, 1).Style.Font.Bold = true;
-            ws.Cell(row, 1).Style.Font.FontSize = 14;
-            row += 2;
-
-            // 1. Исходные данные — как ввёл пользователь
-            WriteHeader(ws, row++, "Исходные данные");
-            int start = row - 1;
-            foreach (var inp in _lastInputs!)
+            if (!TryReadProblemFromUi(out var problem))
             {
-                ws.Cell(row, 1).Value = inp.Name;
-                ws.Cell(row, 2).Value = inp.Symbol;
-                SetValue(ws.Cell(row, 3), inp.Value);
-                ws.Cell(row, 4).Value = inp.Unit;
-                ws.Cell(row, 3).Style.Alignment.Horizontal = XLAlignmentHorizontalValues.Right;
-                row++;
+                MessageBox.Show("Проверьте корректность чисел перед сохранением.", "Ошибка", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
             }
-            Border(ws, start, row - 1);
-            row++;
 
-            // 2. Приведённые параметры (внутренние единицы расчёта)
-            WriteHeader(ws, row++, "Приведённые параметры");
-            start = row - 1;
-            AddNumber(ws, ref row, "Интенсивность потока заявок", "λ", _lastLambda, "заявок/час", "0.0000");
-            AddNumber(ws, ref row, "Интенсивность обслуживания", "μ", _lastMu, "обсл./час", "0.0000");
-            AddNumber(ws, ref row, "Приведённая интенсивность (λ/μ)", "ρ", _lastRho, "", "0.0000");
-            Border(ws, start, row - 1);
-            row++;
-
-            // 3. Результаты
-            WriteHeader(ws, row++, "Результаты расчёта");
-            start = row - 1;
-            foreach (var r in _lastResults!)
+            var dlg = new SaveFileDialog
             {
-                switch (r.Kind)
-                {
-                    case ResultKind.Probability:
-                        AddNumber(ws, ref row, r.Name, r.Symbol, r.Value, "", "0.0000");
-                        break;
-                    case ResultKind.Rate:
-                        AddNumber(ws, ref row, r.Name, r.Symbol, r.Value, r.Unit, "0.0000");
-                        break;
-                    case ResultKind.Time:
-                        AddNumber(ws, ref row, r.Name, r.Symbol, r.Value * 60, "мин", "0.0000");
-                        break;
-                    default:
-                        AddNumber(ws, ref row, r.Name, r.Symbol, r.Value, r.Unit, "0.0000");
-                        break;
-                }
-            }
-            Border(ws, start, row - 1);
-
-            wb.SaveAs(path);
-        }
-
-        private static void WriteHeader(IXLWorksheet ws, int row, string firstTitle)
-        {
-            string[] titles = { firstTitle, "Обозначение", "Значение", "Ед. изм." };
-            for (int i = 0; i < titles.Length; i++)
-            {
-                var c = ws.Cell(row, i + 1);
-                c.Value = titles[i];
-                c.Style.Font.Bold = true;
-                c.Style.Fill.BackgroundColor = XLColor.LightGray;
-            }
-        }
-
-        private static void AddNumber(IXLWorksheet ws, ref int row, string name, string symbol,
-                                      double value, string unit, string numberFormat)
-        {
-            ws.Cell(row, 1).Value = name;
-            ws.Cell(row, 2).Value = symbol;
-            ws.Cell(row, 3).Value = value;
-            ws.Cell(row, 3).Style.NumberFormat.Format = numberFormat;
-            ws.Cell(row, 4).Value = unit;
-            row++;
-        }
-
-        private static void SetValue(IXLCell cell, object value)
-        {
-            switch (value)
-            {
-                case double d: cell.Value = d; break;
-                case int i: cell.Value = i; break;
-                default: cell.Value = value?.ToString() ?? ""; break;
-            }
-        }
-
-        private static void Border(IXLWorksheet ws, int firstRow, int lastRow)
-        {
-            var range = ws.Range(firstRow, 1, lastRow, 4);
-            range.Style.Border.OutsideBorder = XLBorderStyleValues.Thin;
-            range.Style.Border.InsideBorder = XLBorderStyleValues.Thin;
-        }
-
-        // ---------- Математика ----------
-        private static double Factorial(int n)
-        {
-            double res = 1;
-            for (int i = 2; i <= n; i++) res *= i;
-            return res;
-        }
-
-        private static ResultRow P0Row(double p0) =>
-            new("Вероятность простоя", "P0", p0, ResultKind.Probability);
-        private static ResultRow PotkRow(double potk) =>
-            new("Вероятность отказа", "Pотк", potk, ResultKind.Probability, "", true);
-        private static ResultRow QRow(double q) =>
-            new("Относительная пропускная способность", "Q", q, ResultKind.Probability);
-        private static ResultRow ARow(double a) =>
-            new("Абсолютная пропускная способность", "A", a, ResultKind.Rate, "заявок/час");
-        private static ResultRow KRow(double k) =>
-            new("Среднее число занятых каналов", "k", k, ResultKind.Count, "");
-        private static ResultRow LochRow(double l) =>
-            new("Среднее число заявок в очереди", "Lоч", l, ResultKind.Count, "");
-        private static ResultRow TochRow(double t) =>
-            new("Среднее время ожидания в очереди", "Tоч", t, ResultKind.Time);
-        private static ResultRow LsistRow(double l) =>
-            new("Среднее число заявок в системе", "Lсист", l, ResultKind.Count, "");
-        private static ResultRow TsistRow(double t) =>
-            new("Среднее время в системе", "Tсист", t, ResultKind.Time);
-
-        private static List<ResultRow> CalculateSingleFail(double lambda, double mu)
-        {
-            double p0 = mu / (lambda + mu);
-            double potk = lambda / (lambda + mu);
-            double q = 1 - potk;
-            double a = lambda * q;
-
-            return new() { P0Row(p0), PotkRow(potk), QRow(q), ARow(a) };
-        }
-
-        private static List<ResultRow> CalculateMultiFail(double lambda, double mu, int n)
-        {
-            double rho = lambda / mu;
-            double sum = 0;
-            for (int k = 0; k <= n; k++) sum += Math.Pow(rho, k) / Factorial(k);
-            double p0 = 1 / sum;
-            double potk = (Math.Pow(rho, n) / Factorial(n)) * p0;
-            double q = 1 - potk;
-            double a = lambda * q;
-            double kAvg = a / mu;
-
-            return new() { P0Row(p0), PotkRow(potk), QRow(q), ARow(a), KRow(kAvg) };
-        }
-
-        private static List<ResultRow> CalculateSingleInfiniteQueue(double lambda, double rho)
-        {
-            if (rho >= 1)
-                throw new Exception("Условие ρ < 1 не выполняется! Очередь будет расти до бесконечности.");
-
-            double p0 = 1 - rho;
-            double loch = (rho * rho) / (1 - rho);
-            double toch = loch / lambda;
-            double lsist = rho / (1 - rho);
-            double tsist = lsist / lambda;
-
-            return new() { P0Row(p0), LochRow(loch), TochRow(toch), LsistRow(lsist), TsistRow(tsist) };
-        }
-
-        private static List<ResultRow> CalculateMultiInfiniteQueue(double lambda, double rho, int n)
-        {
-            if (rho / n >= 1)
-                throw new Exception("Условие ρ/n < 1 не выполняется! Очередь будет расти до бесконечности.");
-
-            double sum = 0;
-            for (int k = 0; k < n; k++) sum += Math.Pow(rho, k) / Factorial(k);
-            sum += (Math.Pow(rho, n) / Factorial(n)) * (n / (n - rho));
-            double p0 = 1 / sum;
-
-            double pn = (Math.Pow(rho, n) / Factorial(n)) * (n / (n - rho)) * p0;
-            double loch = pn * (rho / n) / (1 - rho / n);
-            double toch = loch / lambda;
-            double lsist = loch + rho;
-            double tsist = lsist / lambda;
-
-            return new() { P0Row(p0), LochRow(loch), TochRow(toch), LsistRow(lsist), TsistRow(tsist) };
-        }
-
-        private static List<ResultRow> CalculateSingleLimitedQueue(double lambda, double rho, int m)
-        {
-            double p0;
-            if (Math.Abs(rho - 1.0) < 0.00001)
-                p0 = 1.0 / (m + 2);
-            else
-                p0 = (1 - rho) / (1 - Math.Pow(rho, m + 2));
-
-            double potk = Math.Pow(rho, m + 1) * p0;
-            double q = 1 - potk;
-            double a = lambda * q;
-
-            double loch = 0;
-            for (int i = 1; i <= m; i++)
-                loch += i * Math.Pow(rho, i + 1) * p0;
-
-            double toch = loch / lambda;
-            double kAvg = 1 - p0;
-            double lsist = loch + kAvg;
-            double tsist = lsist / lambda;
-
-            return new()
-            {
-                P0Row(p0), PotkRow(potk), QRow(q), ARow(a),
-                LochRow(loch), TochRow(toch), LsistRow(lsist), TsistRow(tsist)
+                Title = "Сохранить исходную задачу в файл",
+                Filter = "Текстовые файлы (*.txt)|*.txt",
+                DefaultExt = ".txt",
+                FileName = $"ЗЛП_{problem.VariablesCount}x{problem.ConstraintsCount}.txt"
             };
+            if (dlg.ShowDialog() != true) return;
+
+            try
+            {
+                FileService.SaveProblemToTxt(dlg.FileName, problem);
+                MessageBox.Show($"Задача сохранена:\n{dlg.FileName}", "Сохранение", MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show($"Не удалось сохранить файл:\n{ex.Message}", "Ошибка", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
         }
 
-        private static List<ResultRow> CalculateMultiLimitedQueue(double lambda, double mu, double rho, int n, int m)
+        private void ExportSolution_Click(object sender, RoutedEventArgs e)
         {
-            double sum = 0;
-            for (int k = 0; k <= n; k++) sum += Math.Pow(rho, k) / Factorial(k);
-            for (int k = n + 1; k <= n + m; k++) sum += Math.Pow(rho, k) / (Factorial(n) * Math.Pow(n, k - n));
-            double p0 = 1 / sum;
-
-            double potk = Math.Pow(rho, n + m) / (Factorial(n) * Math.Pow(n, m)) * p0;
-            double q = 1 - potk;
-            double a = lambda * q;
-            double kAvg = a / mu;
-
-            double loch = 0;
-            for (int k = n + 1; k <= n + m; k++)
+            if (_lastResult == null || _currentProblem == null)
             {
-                double pk = Math.Pow(rho, k) / (Factorial(n) * Math.Pow(n, k - n)) * p0;
-                loch += (k - n) * pk;
+                MessageBox.Show("Сначала выполните расчёт (кнопка «Решить»).", "Экспорт решения", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
             }
 
-            double toch = loch / lambda;
-            double lsist = loch + kAvg;
-            double tsist = lsist / lambda;
-
-            return new()
+            var dlg = new SaveFileDialog
             {
-                P0Row(p0), PotkRow(potk), QRow(q), ARow(a), KRow(kAvg),
-                LochRow(loch), TochRow(toch), LsistRow(lsist), TsistRow(tsist)
+                Title = "Выгрузить решение в файл",
+                Filter = "Файлы Excel (*.xlsx)|*.xlsx|Текстовый отчёт (*.txt)|*.txt",
+                DefaultExt = ".xlsx",
+                FileName = $"Решение_Симплекс_{DateTime.Now:yyyyMMdd_HHmm}.xlsx"
             };
+            if (dlg.ShowDialog() != true) return;
+
+            try
+            {
+                string ext = Path.GetExtension(dlg.FileName).ToLowerInvariant();
+                if (ext == ".txt")
+                    FileService.ExportSolutionToTxt(dlg.FileName, _currentProblem, _lastResult);
+                else
+                    FileService.ExportSolutionToXlsx(dlg.FileName, _currentProblem, _lastResult);
+
+                MessageBox.Show($"Решение успешно выгружено:\n{dlg.FileName}", "Экспорт решения", MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show($"Ошибка экспорта:\n{ex.Message}", "Ошибка", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+
+        private static void AddHeaderCell(Grid grid, string text, int row, int col, string bgHex, string fgHex)
+        {
+            var border = new Border
+            {
+                Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString(bgHex)),
+                BorderBrush = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#E5E7EB")),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(4),
+                Margin = new Thickness(2),
+                Padding = new Thickness(10, 6, 10, 6),
+                MinWidth = 62
+            };
+            border.Child = new TextBlock
+            {
+                Text = text,
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString(fgHex)),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetRow(border, row);
+            Grid.SetColumn(border, col);
+            grid.Children.Add(border);
+        }
+
+        private static void AddDataCell(Grid grid, string text, int row, int col, bool highlight)
+        {
+            var border = new Border
+            {
+                Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString(highlight ? "#DBEAFE" : "#FFFFFF")),
+                BorderBrush = new SolidColorBrush((Color)ColorConverter.ConvertFromString(highlight ? "#60A5FA" : "#E5E7EB")),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(4),
+                Margin = new Thickness(2),
+                Padding = new Thickness(10, 5, 10, 5),
+                MinWidth = 62
+            };
+            border.Child = new TextBlock
+            {
+                Text = text,
+                FontSize = 12.5,
+                FontWeight = highlight ? FontWeights.Bold : FontWeights.Normal,
+                Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString(highlight ? "#1E40AF" : "#1F2937")),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetRow(border, row);
+            Grid.SetColumn(border, col);
+            grid.Children.Add(border);
         }
     }
 }
